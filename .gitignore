@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.so
+*.dylib
+/hblad2dng
+*.dng
+*.3fr
+*.3FR
+*.fff
+*.FFF
+*.tif
