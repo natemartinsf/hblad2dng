@@ -24,6 +24,11 @@ the bundled colour profiles are specific to the CFV-50c sensor.
 - **Phocus-matched colour.** A DNG camera profile fitted to Phocus renders
   (forward matrix + 3D look table + tone curve) is embedded in every DNG.
   Median ΔE2000 ≈ 1 against Phocus across the test set.
+- **Hot-pixel repair.** Known defects of *your* back (from a map you build
+  once, see below) are repaired when they stand out in a frame, plus strictly
+  detected transient hot pixels at ISO 1600+. Each repaired photosite gets the
+  median of its 8 same-colour neighbours; nothing else is touched, and the
+  count is recorded in the DNG.
 - **Metadata.** Capture date, ISO, shutter speed, orientation, IPTC/XMP are
   copied; the DNG gets the source file's date. The real camera model is also
   written to the keywords and `XMP-dc:Source`.
@@ -50,6 +55,20 @@ Self-test any time: `.venv/bin/python tests/test_roundtrip.py`
 
 Folders are searched recursively; existing DNGs are skipped unless
 `--overwrite`. `--no-profile` writes only Hasselblad's colour matrix.
+
+### Hot-pixel map (once per back)
+
+    hblad2dng --build-defect-map ~/Photography      # scans up to 60 files per back
+
+Photosites that read hot in 3 or more frames are saved as that back's defect
+map in `~/.config/hblad2dng/defects-<back id>.npy` (the back id is the first
+half of the EXIF ImageUniqueID). Use at least 10, ideally 40+ files across
+different ISOs. On the CFV-50c we tested, ~1,800 photosites (0.004%) were
+permanent hot pixels; no stuck-dark pixels. `--no-hotpixel` disables repair.
+
+How it tells hot pixels from detail: a defective photosite stands far above
+all 8 same-colour neighbours *and* the 4 adjacent other-colour photosites show
+no matching bump. Real detail always spills into neighbours through lens blur.
 
 **No 3FR/FFF pair is needed.** Either format converts on its own; the
 calibration is read from each file.
@@ -121,7 +140,7 @@ be added to `tools/`.
 - [x] Lossless 3FR/FFF → DNG with verification
 - [x] Factory channel calibration
 - [x] Phocus-matched DNG profile and Capture One ICC
-- [ ] Hot-pixel repair (per-back defect map + per-image detection)
+- [x] Hot-pixel repair (per-back defect map + per-image detection)
 - [ ] Row-noise (banding) correction for ISO ≥ 3200
 - [ ] Profile-fitting tools
 

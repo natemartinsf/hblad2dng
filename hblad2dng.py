@@ -17,7 +17,7 @@ import argparse, ctypes, json, os, struct, subprocess, sys
 import numpy as np
 import rawpy
 
-VERSION = "0.5"
+VERSION = "0.6"
 TILE = 256
 
 # ---------------------------------------------------------------- LJ92 encoder
@@ -127,7 +127,7 @@ def write_dng(path, ifd0, raw_ifd, preview_bytes, tiles):
 
 # ---------------------------------------------------------------- conversion
 def exif_json(path):
-    out = subprocess.run(["exiftool", "-j", "-n", "-G1", "-IFD0:all", path],
+    out = subprocess.run(["exiftool", "-j", "-n", "-G1", "-IFD0:all", "-ExifIFD:ImageUniqueID", "-ExifIFD:ISO", path],
                          capture_output=True, text=True, check=True).stdout
     return json.loads(out)[0]
 
@@ -169,6 +169,87 @@ def read_preview(src, meta):
     except (KeyError, ValueError):
         return None
 
+# ---------------------------------------------------------------- hot pixels
+CONFIG_DIR = os.path.expanduser("~/.config/hblad2dng")
+
+def back_id(meta):
+    """Stable per-back ID: first half of EXIF ImageUniqueID (second half counts frames)."""
+    uid = str(meta.get("ExifIFD:ImageUniqueID", "")).strip()
+    return uid[-16:-8] if len(uid) >= 16 else None
+
+def same_colour_stats(a):
+    """Per photosite: median / max of its 8 same-colour neighbours, and its residual in
+    units of the plane's robust noise. Returns (residual_sigma, median, max)."""
+    H, W = a.shape
+    res = np.zeros((H, W), np.float32); med = np.zeros((H, W), np.float32); mx = np.zeros((H, W), np.float32)
+    for dy in (0, 1):
+        for dx in (0, 1):
+            p = a[dy::2, dx::2]; P = np.pad(p, 1, mode="edge")
+            nb = np.stack([P[1+i:1+i+p.shape[0], 1+j:1+j+p.shape[1]]
+                           for i in (-1, 0, 1) for j in (-1, 0, 1) if (i, j) != (0, 0)])
+            m = np.median(nb, 0); r = p - m
+            sig = 1.4826 * np.median(np.abs(r)) + 1.0
+            res[dy::2, dx::2] = r / sig; med[dy::2, dx::2] = m; mx[dy::2, dx::2] = nb.max(0)
+    return res, med, mx
+
+def detect_hot(a, res=None, med=None, mx=None, strict=False):
+    """Hot photosites: far above all 8 same-colour neighbours while the 4 adjacent
+    other-colour photosites show no matching bump (lens blur spreads real detail
+    into neighbours; a defective photosite does not)."""
+    if res is None:
+        res, med, mx = same_colour_stats(a)
+    H, W = a.shape
+    R = np.pad(res, 1, mode="edge")
+    adj = np.stack([R[0:H, 1:W+1], R[2:H+2, 1:W+1], R[1:H+1, 0:W], R[1:H+1, 2:W+2]]).max(0)
+    if strict:
+        return (res > 25) & (a > mx + 2 * (mx - med) + 100) & (adj < 2.0)
+    return (res > 10) & (a > mx + (mx - med) + 50) & (adj < 3.0)
+
+def load_defect_map(bid):
+    path = os.path.join(CONFIG_DIR, "defects-%s.npy" % bid)
+    return np.load(path) if bid and os.path.exists(path) else None
+
+def repair_hot(img, defects, iso):
+    """Repair known defects (when they stand out in this frame) and, at ISO >= 1600,
+    strictly-detected transient hot pixels. Replacement = median of same-colour neighbours."""
+    a = img.astype(np.float32)
+    res, med, mx = same_colour_stats(a)
+    fix = np.zeros(a.shape, bool)
+    if defects is not None and len(defects):
+        y, x = defects[:, 0], defects[:, 1]
+        ok = (y < a.shape[0]) & (x < a.shape[1]); y, x = y[ok], x[ok]
+        fix[y, x] = res[y, x] > 3.0              # known location: lower bar
+    if iso >= 1600:
+        fix |= detect_hot(a, res, med, mx, strict=True)
+    out = img.copy()
+    out[fix] = np.round(med[fix]).astype(img.dtype)
+    return out, fix
+
+def build_defect_map(paths, max_files=60, min_hits=3):
+    """Scan a sample of a back's files; photosites hot in >= min_hits frames are defects."""
+    import random
+    files = list(find_sources(paths)); random.seed(1); random.shuffle(files)
+    by_back = {}
+    for f in files:
+        bid = back_id(exif_json(f))
+        if bid and len(by_back.setdefault(bid, [])) < max_files:
+            by_back[bid].append(f)
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    for bid, fl in by_back.items():
+        acc = None
+        for i, f in enumerate(fl):
+            im = rawpy.imread(f).raw_image.astype(np.float32)
+            h = detect_hot(im)
+            acc = h.astype(np.uint16) if acc is None else acc + (h if h.shape == acc.shape else 0)
+            print("  [%s] %d/%d %s: %d flagged" % (bid, i + 1, len(fl), os.path.basename(f), h.sum()), flush=True)
+        if len(fl) < 10:
+            print("  [%s] only %d files; need at least 10 for a reliable map, skipped" % (bid, len(fl)))
+            continue
+        coords = np.argwhere(acc >= min_hits).astype(np.uint16)
+        np.save(os.path.join(CONFIG_DIR, "defects-%s.npy" % bid), coords)
+        print("back %s: %d defects from %d files -> %s" % (bid, len(coords), len(fl),
+              os.path.join(CONFIG_DIR, "defects-%s.npy" % bid)))
+
 def load_profile(path):
     """Camera profile JSON (ForwardMatrix1, HueSatMap, ToneCurve) to embed in each DNG."""
     with open(path) as f:
@@ -198,6 +279,8 @@ def add_profile(ifd0, p):
 
 PROFILE = None
 SUFFIX = ""
+FIX_HOT = True
+CHANGED = {}       # src -> bool mask of pixels deliberately changed (for verification)
 C1_GFX = False    # write a Fujifilm GFX 50S identity so Capture One uses its GFX noise model
 
 def convert(src, outdir):
@@ -234,6 +317,11 @@ def convert(src, outdir):
 
     black, white = int(raw.black_level_per_channel[0]), int(raw.white_level)
     top, left = s.top_margin, s.left_margin
+    repaired = 0
+    if FIX_HOT:
+        img, fixmask = repair_hot(img, load_defect_map(back_id(meta)), int(meta.get("ExifIFD:ISO", 0) or 0))
+        repaired = int(fixmask.sum())
+        CHANGED[src] = fixmask
     ty, tx = -(-h // TILE), -(-w // TILE)
     pad = np.pad(img, ((0, ty * TILE - h), (0, tx * TILE - w)), mode="edge")
     tiles = [lj92_tile(pad[r*TILE:(r+1)*TILE, c*TILE:(c+1)*TILE])
@@ -304,15 +392,23 @@ def convert(src, outdir):
     # Record the real camera where Capture One shows it (keywords) and in XMP.
     subprocess.run(["exiftool", "-q", "-q", "-overwrite_original",
                     "-XMP-dc:Subject-=" + model, "-XMP-dc:Subject+=" + model,
-                    "-XMP-dc:Source=" + model + " (converted by hblad2dng " + VERSION + ")", out], check=True)
+                    "-XMP-dc:Source=%s (converted by hblad2dng %s; hot pixels repaired: %d)" % (model, VERSION, repaired),
+                    out], check=True)
     st = os.stat(src)
     os.utime(out, (st.st_atime, st.st_mtime))
     return out
 
 def verify(src, dng):
-    a = rawpy.imread(src).raw_image_visible
-    b = rawpy.imread(dng).raw_image_visible
-    return a.shape == b.shape and np.array_equal(a, b)
+    """Decoded DNG must equal the source everywhere except pixels we repaired on purpose."""
+    ra, rb = rawpy.imread(src), rawpy.imread(dng)
+    a, b = ra.raw_image, rb.raw_image
+    if a.shape != b.shape:
+        return False
+    changed = CHANGED.pop(src, None)
+    diff = a != b
+    if changed is None:
+        return not diff.any()
+    return not (diff & ~changed).any()
 
 def find_sources(paths):
     for p in paths:
@@ -335,7 +431,14 @@ def main():
     ap.add_argument("--c1-gfx", action="store_true",
                     help="label DNGs as Fujifilm GFX 50S so Capture One applies its GFX noise model; use with the bundled ICC")
     ap.add_argument("--suffix", default="", help="text added to output names, e.g. _gfx")
+    ap.add_argument("--no-hotpixel", action="store_true", help="leave hot pixels untouched")
+    ap.add_argument("--build-defect-map", action="store_true",
+                    help="scan the given files/folders and save a hot-pixel map per back, then exit")
     a = ap.parse_args()
+    global FIX_HOT
+    FIX_HOT = not a.no_hotpixel
+    if a.build_defect_map:
+        build_defect_map(a.paths); return
     global PROFILE, SUFFIX, C1_GFX
     SUFFIX, C1_GFX = a.suffix, a.c1_gfx
     if not a.no_profile:
