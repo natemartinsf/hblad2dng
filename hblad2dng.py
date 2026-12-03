@@ -17,7 +17,7 @@ import argparse, ctypes, json, os, struct, subprocess, sys
 import numpy as np
 import rawpy
 
-VERSION = "0.6"
+VERSION = "0.7"
 TILE = 256
 
 # ---------------------------------------------------------------- LJ92 encoder
@@ -225,6 +225,47 @@ def repair_hot(img, defects, iso):
     out[fix] = np.round(med[fix]).astype(img.dtype)
     return out, fix
 
+# ---- row (line) noise filter: opt-in, high ISO only ---------------------------
+def _noise_model(sig, r, black):
+    """sigma(signal) from robust residual spread in signal bins: sigma^2 = a + b*(s-black)."""
+    s = sig.ravel()[::7]; v = r.ravel()[::7]
+    edges = np.percentile(s, np.linspace(1, 95, 25))
+    xs, ys = [], []
+    for lo, hi in zip(edges[:-1], edges[1:]):
+        m = (s >= lo) & (s < hi)
+        if m.sum() > 500:
+            xs.append(np.median(s[m]) - black); ys.append((1.4826*np.median(np.abs(v[m])))**2)
+    b, a = np.polyfit(xs, ys, 1)
+    return max(a, 1.0), max(b, 0.0)
+
+def line_denoise(img, black, sigma_h=24.0, clip=2.0, reject=3.0):
+    """Remove short horizontal streaks (row-wise read noise) from a Bayer CFA, per colour plane.
+    Streak estimate = horizontally smoothed vertical residual, using only pixels that look like noise
+    (|residual| < reject*sigma) so real horizontal edges are left alone."""
+    from scipy.ndimage import gaussian_filter1d   # only needed with --rowfix
+    a = img.astype(np.float32); out = a.copy()
+    for dy in (0, 1):
+        for dx in (0, 1):
+            p = a[dy::2, dx::2]
+            # vertical reference: median of the 3 same-colour rows above and below
+            pad = np.pad(p, ((3, 3), (0, 0)), mode='reflect')
+            nb = np.stack([pad[3+k:3+k+p.shape[0]] for k in (-3, -2, -1, 1, 2, 3)])
+            ref = np.median(nb, 0)
+            r = p - ref
+            A, B = _noise_model(ref, r, black)
+            sig = np.sqrt(A + B*np.maximum(ref - black, 0))
+            w = (np.abs(r) < reject*sig).astype(np.float32)
+            rc = np.clip(r, -clip*sig, clip*sig) * w
+            num = gaussian_filter1d(rc, sigma_h, axis=1, mode='reflect')
+            den = gaussian_filter1d(w, sigma_h, axis=1, mode='reflect')
+            streak = np.where(den > 0.5, num/np.maximum(den, 1e-3), 0.0)
+            # the reference rows carry streaks too; the residual against a 6-row median
+            # over-estimates the row's own streak by ~1/6 of neighbours' -> negligible
+            out[dy::2, dx::2] = p - streak
+    return np.clip(np.round(out), 0, 65535).astype(img.dtype)
+
+ROWFIX_MIN_ISO = 3200
+
 def build_defect_map(paths, max_files=60, min_hits=3):
     """Scan a sample of a back's files; photosites hot in >= min_hits frames are defects."""
     import random
@@ -280,7 +321,8 @@ def add_profile(ifd0, p):
 PROFILE = None
 SUFFIX = ""
 FIX_HOT = True
-CHANGED = {}       # src -> bool mask of pixels deliberately changed (for verification)
+EXPECTED = {}      # src -> raw array the DNG must decode to (for verification)
+ROWFIX = False     # opt-in horizontal line-noise filter
 C1_GFX = False    # write a Fujifilm GFX 50S identity so Capture One uses its GFX noise model
 
 def convert(src, outdir):
@@ -321,7 +363,13 @@ def convert(src, outdir):
     if FIX_HOT:
         img, fixmask = repair_hot(img, load_defect_map(back_id(meta)), int(meta.get("ExifIFD:ISO", 0) or 0))
         repaired = int(fixmask.sum())
-        CHANGED[src] = fixmask
+    iso = int(meta.get("ExifIFD:ISO", 0) or 0)
+    rowfixed = ROWFIX and iso >= ROWFIX_MIN_ISO
+    if rowfixed:   # active area only; masked margins keep their original values
+        img = img.copy()
+        img[top:top + s.height, left:left + s.width] = line_denoise(
+            img[top:top + s.height, left:left + s.width], black)
+    EXPECTED[src] = img
     ty, tx = -(-h // TILE), -(-w // TILE)
     pad = np.pad(img, ((0, ty * TILE - h), (0, tx * TILE - w)), mode="edge")
     tiles = [lj92_tile(pad[r*TILE:(r+1)*TILE, c*TILE:(c+1)*TILE])
@@ -392,23 +440,21 @@ def convert(src, outdir):
     # Record the real camera where Capture One shows it (keywords) and in XMP.
     subprocess.run(["exiftool", "-q", "-q", "-overwrite_original",
                     "-XMP-dc:Subject-=" + model, "-XMP-dc:Subject+=" + model,
-                    "-XMP-dc:Source=%s (converted by hblad2dng %s; hot pixels repaired: %d)" % (model, VERSION, repaired),
+                    "-XMP-dc:Source=%s (converted by hblad2dng %s; hot pixels repaired: %d%s)" % (
+                        model, VERSION, repaired, "; line noise filtered" if rowfixed else ""),
                     out], check=True)
     st = os.stat(src)
     os.utime(out, (st.st_atime, st.st_mtime))
     return out
 
 def verify(src, dng):
-    """Decoded DNG must equal the source everywhere except pixels we repaired on purpose."""
-    ra, rb = rawpy.imread(src), rawpy.imread(dng)
-    a, b = ra.raw_image, rb.raw_image
-    if a.shape != b.shape:
-        return False
-    changed = CHANGED.pop(src, None)
-    diff = a != b
-    if changed is None:
-        return not diff.any()
-    return not (diff & ~changed).any()
+    """Decoded DNG must equal exactly what we meant to write: the source raw data,
+    plus any hot-pixel repair / line filtering applied on purpose."""
+    b = rawpy.imread(dng).raw_image
+    a = EXPECTED.pop(src, None)
+    if a is None:
+        a = rawpy.imread(src).raw_image
+    return a.shape == b.shape and np.array_equal(a, b)
 
 def find_sources(paths):
     for p in paths:
@@ -432,6 +478,8 @@ def main():
                     help="label DNGs as Fujifilm GFX 50S so Capture One applies its GFX noise model; use with the bundled ICC")
     ap.add_argument("--suffix", default="", help="text added to output names, e.g. _gfx")
     ap.add_argument("--no-hotpixel", action="store_true", help="leave hot pixels untouched")
+    ap.add_argument("--rowfix", action="store_true",
+                    help="filter horizontal line (row) noise at ISO >= %d; experimental" % ROWFIX_MIN_ISO)
     ap.add_argument("--build-defect-map", action="store_true",
                     help="scan the given files/folders and save a hot-pixel map per back, then exit")
     a = ap.parse_args()
@@ -439,8 +487,8 @@ def main():
     FIX_HOT = not a.no_hotpixel
     if a.build_defect_map:
         build_defect_map(a.paths); return
-    global PROFILE, SUFFIX, C1_GFX
-    SUFFIX, C1_GFX = a.suffix, a.c1_gfx
+    global PROFILE, SUFFIX, C1_GFX, ROWFIX
+    SUFFIX, C1_GFX, ROWFIX = a.suffix, a.c1_gfx, a.rowfix
     if not a.no_profile:
         here = os.path.dirname(os.path.realpath(__file__))
         PROFILE = load_profile(a.profile or os.path.join(here, "profiles", "CFV-50c_PhocusMatch.json"))

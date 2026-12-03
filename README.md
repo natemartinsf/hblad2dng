@@ -70,6 +70,26 @@ How it tells hot pixels from detail: a defective photosite stands far above
 all 8 same-colour neighbours *and* the 4 adjacent other-colour photosites show
 no matching bump. Real detail always spills into neighbours through lens blur.
 
+### Line (row) noise filter (optional)
+
+    hblad2dng --rowfix folder
+
+At ISO 3200 and above this removes short horizontal streaks of read noise,
+per colour channel, before the DNG is written. Each row is compared with the
+same-colour rows around it; the difference is smoothed along the row, using
+only pixels whose difference looks like noise, so real horizontal edges are
+left alone. Lower ISOs are never touched (at ISO 200 scene detail would be
+mistaken for streaks). Off by default: on the files we tested the banding is
+invisible at 1:1, and Capture One's Enhanced Denoise with `--c1-gfx` showed
+no lines either way. Measured in Capture One exports (horizontal / vertical
+banding in dark flat areas, 1.0 = none): John ISO 6400 0.98 → 0.94,
+Vertical-Tasting ISO 6400 1.26 → 0.94. Use it if a pushed high-ISO shot shows
+lines. Needs `scipy`.
+
+The back's own masked (optically black) columns are not used: their row
+noise barely correlates with the image's (r ≈ 0.2), which suggests the back
+already corrects from them.
+
 **No 3FR/FFF pair is needed.** Either format converts on its own; the
 calibration is read from each file.
 
@@ -141,7 +161,7 @@ be added to `tools/`.
 - [x] Factory channel calibration
 - [x] Phocus-matched DNG profile and Capture One ICC
 - [x] Hot-pixel repair (per-back defect map + per-image detection)
-- [ ] Row-noise (banding) correction for ISO ≥ 3200
+- [x] Line-noise filter for ISO ≥ 3200 (`--rowfix`, opt-in)
 - [ ] Profile-fitting tools
 
 ## Credits

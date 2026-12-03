@@ -31,7 +31,7 @@ $CC -O2 -Wall $LDFLAGS -o "$LIB" lj92enc.c
 echo "== Creating Python environment (.venv)"
 "$PY" -m venv .venv
 .venv/bin/pip install -q --upgrade pip
-.venv/bin/pip install -q rawpy numpy
+.venv/bin/pip install -q rawpy numpy scipy
 
 echo "== Installing command"
 cat > hblad2dng <<WRAP
